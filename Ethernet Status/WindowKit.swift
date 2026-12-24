@@ -2049,7 +2049,8 @@ enum SheetHost {
 }
 
 extension NSAlert {
-    /// The first button is the default one. One named "Cancel" also answers Escape.
+    /// The first button is the default one, unless `destructive`: then Return does nothing. One named
+    /// "Cancel" also answers Escape.
     convenience init(_ title: String, _ message: String = "", style: NSAlert.Style = .warning, buttons: [String] = ["OK"],
                      destructive: Bool = false) {
         self.init()
@@ -2131,6 +2132,7 @@ struct AlertRequest: Identifiable {
         AlertRequest(title: title, message: message, primary: nil, dismissTitle: button, onDismiss: then)
     }
 
+    /// Return answers with the action, unless its role is `.destructive`: then it takes a click.
     static func confirm(_ title: String, _ message: String, action: String, role: ButtonRole? = nil,
                         dismiss: String = "Cancel", cancel: (@MainActor () -> Void)? = nil,
                         perform: @escaping @MainActor () -> Void) -> AlertRequest {
@@ -2178,7 +2180,9 @@ struct AlertHost: View {
                    presenting: queue.presented) { alert in
                 if let primary = alert.primary {
                     Button(alert.dismissTitle, role: .cancel) { alert.onDismiss?() }
-                    Button(primary.title, role: primary.role) { primary.perform() }.keyboardShortcut(.defaultAction)
+                    // macOS gives Return to a plain action and withholds it from a destructive one.
+                    // A `.defaultAction` shortcut here would override that.
+                    Button(primary.title, role: primary.role) { primary.perform() }
                 } else {
                     Button(alert.dismissTitle) { alert.onDismiss?() }.keyboardShortcut(.defaultAction)
                 }
