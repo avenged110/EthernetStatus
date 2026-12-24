@@ -90,7 +90,10 @@ public final class LogFileMonitor: Loggable {
 
     public private(set) var logFileExists: Bool = false
 
-    private var source: (any DispatchSourceFileSystemObject)?
+    @ObservationIgnored private var source: (any DispatchSourceFileSystemObject)?
+    /// The retry waiting to run, if any. `stop()` cancels it, or it would start the monitor again.
+    @ObservationIgnored private var retry: Task<Void, Never>?
+    @ObservationIgnored private var isRunning = false
 
     public init() {}
 
@@ -99,32 +102,46 @@ public final class LogFileMonitor: Loggable {
     /// runs it on the main actor shortly after.
     isolated deinit {
         source?.cancel()
+        retry?.cancel()
     }
 
-    public func start() { start(retriesRemaining: 3, delay: 0.5) }
+    public func start() {
+        isRunning = true
+        start(retriesRemaining: 3, delay: 0.5)
+    }
 
     public func stop() {
-        source?.cancel()
-        source = nil
+        isRunning = false
+        closeSource()
     }
 
-    /// Re-reads the file's existence without restarting the monitor — call after clearing
-    /// or deleting the log from a button action.
+    private func closeSource() {
+        source?.cancel()
+        source = nil
+        retry?.cancel()
+        retry = nil
+    }
+
+    /// Re-reads the file's existence — call after creating, clearing or deleting the log from
+    /// a button action. Starts watching again if the folder could not be watched before.
     public func refresh() {
-        logFileExists = FileManager.default.fileExists(atPath: Logger.safeLogFileURL.path)
+        if isRunning, source == nil { start() } else { updateExistence() }
+    }
+
+    /// Set only when it differs: views follow it, and the folder can be a busy one.
+    private func updateExistence() {
+        let exists = FileManager.default.fileExists(atPath: Logger.safeLogFileURL.path)
+        if logFileExists != exists { logFileExists = exists }
     }
 
     /// `retriesRemaining` is threaded through so a failing open cannot re-arm a fresh
     /// budget each attempt — retrying via the public `start()` would turn a persistently
     /// unopenable directory into an unbounded retry chain.
     private func start(retriesRemaining: Int, delay: TimeInterval) {
-        stop()
+        closeSource()
+        updateExistence()
 
-        /// Resolved once: `safeLogFileURL` can do FileManager work on a cold cache.
-        let logFileURL = Logger.safeLogFileURL
-        logFileExists = FileManager.default.fileExists(atPath: logFileURL.path)
-
-        let path = logFileURL.deletingLastPathComponent().path
+        let path = Logger.logDirectoryURL.path
         guard let descriptor = try? FileDescriptor.open(FilePath(path), .readOnly,
                                                         options: .eventOnly) else {
             log("Failed to open log directory for monitoring: \(path)", level: .warning)
@@ -145,12 +162,11 @@ public final class LogFileMonitor: Loggable {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 let flags = self.source?.data ?? []
-                self.logFileExists = FileManager.default.fileExists(
-                    atPath: Logger.safeLogFileURL.path)
+                self.updateExistence()
                 if flags.contains(.rename) || flags.contains(.delete) {
                     /// The watched directory went away. A fresh situation rather than a
                     /// continuation of a failing attempt, so the budget starts over.
-                    self.stop()
+                    self.closeSource()
                     self.scheduleRestart(retriesRemaining: 3, delay: 0.5)
                 }
             }
@@ -168,17 +184,17 @@ public final class LogFileMonitor: Loggable {
     ///
     /// Gated on nothing but a re-attempt: a retry only happens when the DIRECTORY could not
     /// be opened, in which case the file cannot exist either, so testing for the file would
-    /// never recover. Resolving the log URL creates the directory as a side effect, which is
-    /// what makes a bare retry likely to succeed.
+    /// never recover. While logging is on, preparing the log makes the folder again first.
     private func scheduleRestart(retriesRemaining: Int, delay: TimeInterval) {
         guard retriesRemaining > 0 else {
             log("Giving up on re-establishing the log directory monitor.", level: .warning)
             return
         }
-        Task { @MainActor [weak self] in
+        retry = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(delay))
-            /// A `start()` that already succeeded in the meantime makes this retry moot.
-            guard let self, self.source == nil else { return }
+            guard !Task.isCancelled, let self else { return }
+            self.retry = nil
+            Logger.prepareLogDirectory()
             self.start(retriesRemaining: retriesRemaining - 1, delay: delay * 2.0)
         }
     }

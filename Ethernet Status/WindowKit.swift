@@ -204,7 +204,7 @@ public struct SettingsWindowConfiguration {
     public var installsTemporaryMainMenu: Bool
 
     /// Selector on `NSApp.delegate` that the temporary menu's "About <app>" item targets.
-    /// Nil leaves the item pointing at AppKit's standard About panel.
+    /// Nil opens `AboutPanel`.
     public var aboutMenuAction: Selector?
 
     /// Called after the window is built and before it is shown. The escape hatch for
@@ -775,7 +775,7 @@ public struct SettingsFocusSinkWrapper<Content: View>: View {
 public enum SettingsMainMenu {
 
     /// `aboutAction` targets `NSApp.delegate`, for an app that routes About somewhere of
-    /// its own; nil leaves AppKit's standard About panel.
+    /// its own; nil opens `AboutPanel`.
     public static func make(aboutAction: Selector? = nil) -> NSMenu {
         let mainMenu = NSMenu()
         let appName = ProcessInfo.processInfo.processName
@@ -791,9 +791,10 @@ public enum SettingsMainMenu {
             aboutItem.target = NSApp.delegate
             appSubmenu.addItem(aboutItem)
         } else {
-            appSubmenu.addItem(withTitle: "About \(appName)",
-                               action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
-                               keyEquivalent: "")
+            let aboutItem = NSMenuItem(title: "About \(appName)",
+                                       action: #selector(AboutAction.show(_:)), keyEquivalent: "")
+            aboutItem.target = AboutAction.shared
+            appSubmenu.addItem(aboutItem)
         }
 
         appSubmenu.addItem(.separator())
@@ -894,6 +895,13 @@ public final class CleanEditMenu: NSMenu, NSMenuDelegate {
     }
 }
 
+/// The target of an About item that opens `AboutPanel`. A menu item holds its target weakly.
+@MainActor
+private final class AboutAction: NSObject {
+    static let shared = AboutAction()
+    @objc func show(_ sender: Any?) { AboutPanel.show() }
+}
+
 // MARK: - Undo Actions
 
 /// Declares the responder-chain actions `undo:` and `redo:` so the Edit menu can name them
@@ -936,7 +944,8 @@ public enum MainWindowLifetime: Loggable {
     /// Terminate the app when `window` closes.
     public static func terminateWhenClosed(_ window: NSWindow) {
         let id = ObjectIdentifier(window)
-        guard observers[id] == nil else { return }
+        /// The window itself, not only its address, which a new one can have after it.
+        guard observers[id]?.window !== window else { return }
         observers[id] = CloseObserver(window: window)
         log("Watching \"\(window.title)\" — closing it quits the app.")
     }
@@ -951,7 +960,10 @@ public enum MainWindowLifetime: Loggable {
     /// `willCloseNotification` on the main thread.
     @MainActor
     private final class CloseObserver: NSObject {
+        private(set) weak var window: NSWindow?
+
         init(window: NSWindow) {
+            self.window = window
             super.init()
             NotificationCenter.default.addObserver(
                 self, selector: #selector(windowWillClose(_:)),

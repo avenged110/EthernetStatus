@@ -422,6 +422,23 @@ private func trimLogFile(at fileURL: URL, knownSize size: UInt64) {
     }
 }
 
+/// Creates the empty log file, and its folder again if that was deleted since the URL was
+/// resolved: the URL is cached, so nothing else would, and no line would be written until the
+/// next launch. Not a `.custom` folder, which is the app's own: one the person has moved would
+/// come back empty in its old place.
+private func createLogFile(at fileURL: URL) -> Bool {
+    if case .custom = configuration.destination {} else {
+        try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    }
+    do {
+        try Data().write(to: fileURL, options: .atomic)
+        return true
+    } catch {
+        writeToStandardError("[LOG] ERROR: Failed to create log file at \(fileURL.path): \(error.localizedDescription)\n")
+        return false
+    }
+}
+
 /// Performs the append. Always writes once invoked; whether to accept or drop a message is
 /// decided upstream.
 ///
@@ -431,14 +448,7 @@ private func trimLogFile(at fileURL: URL, knownSize size: UInt64) {
 private func performLogWrite(data: Data, to fileURL: URL) {
     let fileManager = FileManager.default
 
-    if !fileManager.fileExists(atPath: fileURL.path) {
-        do {
-            try Data().write(to: fileURL, options: .atomic)
-        } catch {
-            writeToStandardError("[LOG] ERROR: Failed to create log file at \(fileURL.path): \(error.localizedDescription)\n")
-            return
-        }
-    }
+    if !fileManager.fileExists(atPath: fileURL.path), !createLogFile(at: fileURL) { return }
 
     do {
         let handle = try FileHandle(forUpdating: fileURL)
@@ -551,7 +561,8 @@ public actor LoggerCore {
         let format = configuration.timestampFormat
         let formatter = DateFormatter()
         formatter.dateFormat = format
-        formatter.timeZone = .current
+        /// Follows the system: an app left running can change time zones with its Mac.
+        formatter.timeZone = .autoupdatingCurrent
         formatter.locale = Locale(identifier: "en_US_POSIX")
         self.dateFormatter = formatter
         self.dateFormatterFormat = format
@@ -703,7 +714,8 @@ public actor LoggerCore {
         let interval = configuration.flushInterval
         flushTask = Task.detached(priority: .utility) { [core = self] in
             do {
-                try await Task.sleep(for: .seconds(interval))
+                /// The tolerance lets the system join this wake-up with others.
+                try await Task.sleep(for: .seconds(interval), tolerance: .seconds(interval / 5))
             } catch {
                 return /// Canceled: the buffer was flushed some other way.
             }
@@ -897,15 +909,8 @@ public enum Logger {
     public static func prepareLogDirectory() {
         guard isLoggingEnabled else { return }
 
-        let fileManager = FileManager.default
         let fileURL = safeLogFileURL
-
-        if !fileManager.fileExists(atPath: fileURL.path) {
-            do { try Data().write(to: fileURL, options: .atomic) }
-            catch {
-                writeToStandardError("[LOG] ERROR: Failed to create log file at \(fileURL.path): \(error.localizedDescription)\n")
-            }
-        }
+        if !FileManager.default.fileExists(atPath: fileURL.path) { _ = createLogFile(at: fileURL) }
     }
 
     /// Forgets the resolved log URL so the next write re-resolves it, for a log living in
@@ -1028,15 +1033,16 @@ public enum Logger {
     }
 
     /// Synchronous teardown for `applicationWillTerminate`-style hooks that cannot await.
-    /// Blocks until the buffer is on disk. `LoggerCore` runs on its own executor, not the
-    /// main actor, so this cannot deadlock against the main thread.
-    public static func shutdownLoggingBlocking() {
+    /// Blocks until the buffer is on disk, but no longer than `limit` seconds: a disk that no
+    /// longer answers must not leave a process that never ends. `LoggerCore` runs on its own
+    /// executor, not the main actor, so this cannot deadlock against the main thread.
+    public static func shutdownLoggingBlocking(limit: TimeInterval = 5) {
         let semaphore = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) {
             await shutdownLoggingAwaiting()
             semaphore.signal()
         }
-        semaphore.wait()
+        _ = semaphore.wait(timeout: .now() + limit)
     }
 }
 

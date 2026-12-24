@@ -19,7 +19,7 @@
 /// They are independent; an app may use any of them. Each section opens with its own
 /// documentation. To jump to one, search for "━ 2." (its number).
 ///
-/// Needs DebugLogKit (`Loggable`) and WindowKit (`AboutPanel`), for section 2.
+/// Needs DebugLogKit (`Loggable`) and WindowKit (`AboutPanel`), for sections 1 and 2.
 
 import AppKit
 import Combine
@@ -70,18 +70,14 @@ import SwiftUI
 ///
 /// Owns: `.appInfo`.
 ///
-/// The default action is sent through the responder chain with `target: nil`, as the stock
-/// item is, so an app delegate that implements `orderFrontStandardAboutPanel(_:)` (or a
-/// custom selector passed via `action`) can still intercept it.
+/// Opens WindowKit's `AboutPanel` unless given another action: AppKit's own can hang for seconds
+/// while it reads the credits.
 struct AppInfoCommands: Commands {
     let appName: String
     let action: @MainActor () -> Void
 
     init(appName: String,
-         action: @escaping @MainActor () -> Void = {
-             NSApp.sendAction(#selector(NSApplication.orderFrontStandardAboutPanel(_:)),
-                              to: nil, from: nil)
-         }) {
+         action: @escaping @MainActor () -> Void = { AboutPanel.show() }) {
         self.appName = appName
         self.action = action
     }
@@ -1302,8 +1298,10 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
     /// does not have would otherwise write a line to the log on each one.
     private var didWarnAboutMissingGlyph = false
 
-    /// Cleared by teardown, which stops the observation from re-arming.
-    private var isObserving = false
+    /// Which observation is current, nil for none. One armed before the item was last removed
+    /// still fires once; were it re-armed as well, each hiding and showing would leave one more.
+    private var observation: Int?
+    private var observationCount = 0
 
     private var isInstalled = false
     private var isUpdatingVisibility = false
@@ -1324,7 +1322,7 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
         guard !isInstalled else { return }
         isInstalled = true
         if configuration.isVisible != nil {
-            /// Whatever changes the preference (a checkbox, a restored backup, `defaults write`).
+            /// Whatever changes the preference (a checkbox, a restored backup).
             defaultsObserver = NotificationCenter.default.addObserver(
                 forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.updateVisibility() }
@@ -1387,7 +1385,7 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
     private func removeStatusItem() {
         guard let item = statusItem else { return }
         statusItem = nil
-        isObserving = false
+        observation = nil
         if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
         clickMonitor = nil
         menu?.removeAllItems()
@@ -1477,23 +1475,24 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
     /// `withObservationTracking` fires its `onChange` exactly once, so it is re-armed after
     /// every change. `onChange` runs while the property is mid-write, so the refresh and the
     /// re-arm are deferred to a main-actor task, which reads settled values. The task holds
-    /// the controller weakly and stops once teardown clears `isObserving`, so nothing waits
+    /// the controller weakly and stops once its observation isn't the current one, so nothing waits
     /// on a controller that is gone.
     private func startObserving() {
         guard configuration.observing != nil else { return }
-        isObserving = true
-        observe()
+        observationCount += 1
+        observation = observationCount
+        observe(observationCount)
     }
 
-    private func observe() {
-        guard isObserving, let observing = configuration.observing else { return }
+    private func observe(_ id: Int) {
+        guard observation == id, let observing = configuration.observing else { return }
         withObservationTracking {
             observing()
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.isObserving else { return }
+                guard let self, self.observation == id else { return }
                 self.refreshIcon()
-                self.observe()
+                self.observe(id)
             }
         }
     }

@@ -245,7 +245,10 @@ public struct LaunchAtLoginToggle: View, Loggable {
     public nonisolated static let logTag = "[LaunchAtLogin]"
 
     private let title: String
-    @State private var isOn: Bool = LoginItemManager.isEnabled
+    /// Nil until the first appearance. Not asked for in the initial value, which SwiftUI works out
+    /// at every update of whatever contains this: the question goes to a system service, and the
+    /// main thread waits a millisecond or more for the answer.
+    @State private var isOn: Bool?
 
     public init(title: String = "Launch at login") {
         self.title = title
@@ -254,8 +257,9 @@ public struct LaunchAtLoginToggle: View, Loggable {
     @Environment(\.settingsRowStyle) private var rowStyle
 
     public var body: some View {
+        let current = isOn ?? LoginItemManager.isEnabled
         let binding = Binding(
-            get: { isOn },
+            get: { current },
             set: { newValue in
                 isOn = newValue
                 LoginItemManager.setEnabled(newValue)
@@ -1408,6 +1412,8 @@ struct DampedSpring {
     /// When the remaining motion is under 0.1% of the travel for good: the envelope
     /// of the oscillation, not one zero crossing of it.
     var settlingDuration: Double {
+        // At 1 and above it doesn't oscillate, and the formula has no answer: just under is as long.
+        let dampingFraction = min(dampingFraction, 0.99)
         let naturalFrequency = 2 * .pi / response
         let decay = dampingFraction * naturalFrequency
         let dampedFrequency = naturalFrequency * (1 - dampingFraction * dampingFraction).squareRoot()
@@ -1759,7 +1765,33 @@ private struct AppKitScrollNSView<Content: View, Modifier: ViewModifier>: NSView
         /// hosting view (or buffered for it). See `AppKitScrollRevision`.
         var appliedRevision: Int?
 
+        /// Ends a coast when the content's subject changes. See `showNewSubject()`.
+        private let coastStopper = CoastingScrollStopper()
+        /// The subject changed during a scroll that is still ending.
+        private var awaitsNewSubject = false
+
+        /// Called with a `contentResetKey`, whose changes can then stop a coast.
+        func prepareForNewSubjects() {
+            if let scrollView { coastStopper.install(on: scrollView) }
+        }
+
+        /// To the top, with the new content there at once. Buffered as any other update during a
+        /// scroll is, it would leave the old subject on screen until the coast had run out, and the
+        /// coast would carry the new one away from the top.
+        func showNewSubject() {
+            guard let scrollView else { return }
+            coastStopper.stopForReset(to: .zero)
+            awaitsNewSubject = isLiveScrolling
+            if !isLiveScrolling {
+                cancelSettle()
+                flushPendingRootViewIfPossible()
+            }
+            scrollView.contentView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+
         func removeObservers() {
+            coastStopper.remove()
             if let t = willScrollToken { NotificationCenter.default.removeObserver(t) }
             if let t = didScrollToken  { NotificationCenter.default.removeObserver(t) }
             willScrollToken = nil
@@ -1840,6 +1872,13 @@ private struct AppKitScrollNSView<Content: View, Modifier: ViewModifier>: NSView
         /// the flush and carries the buffer through to its own end.
         func scrollDidEnd() {
             isLiveScrolling = false
+            if awaitsNewSubject {
+                awaitsNewSubject = false
+                cancelSettle()
+                flushPendingRootViewIfPossible()
+                if wiredProxy?.tracksViewport == true { wiredProxy?.liveScrollHandler?(false) }
+                return
+            }
             isSettling = true
             settleGeneration &+= 1
             let generation = settleGeneration
@@ -2153,10 +2192,6 @@ private struct AppKitScrollNSView<Content: View, Modifier: ViewModifier>: NSView
 
         coordinator.willScrollToken = willStart
         coordinator.didScrollToken  = didEnd
-
-        if scrollProxy?.tracksViewport == true {
-            coordinator.observeViewport(of: scrollView.contentView)
-        }
     }
 
     func updateNSView(_ scrollView: HitTestGatedScrollView, context: Context) {
@@ -2236,13 +2271,11 @@ private struct AppKitScrollNSView<Content: View, Modifier: ViewModifier>: NSView
         /// Ordered after the rootView hand-off so the offset applies to the new content,
         /// and skipped on the first update (`appliedResetKey` starts nil) because a
         /// freshly made scroll view is already at the top.
+        if contentResetKey != nil { coordinator.prepareForNewSubjects() }
         if let key = contentResetKey, coordinator.appliedResetKey != key {
             let isFirstApplication = coordinator.appliedResetKey == nil
             coordinator.appliedResetKey = key
-            if !isFirstApplication {
-                scrollView.contentView.scroll(to: .zero)
-                scrollView.reflectScrolledClipView(scrollView.contentView)
-            }
+            if !isFirstApplication { coordinator.showNewSubject() }
         }
     }
 
@@ -2324,6 +2357,9 @@ private struct AppKitScrollNSView<Content: View, Modifier: ViewModifier>: NSView
             }
             scrollProxy?.viewportRequestHandler = { [weak coordinator] in
                 coordinator?.reportViewport()
+            }
+            if scrollProxy?.tracksViewport == true, let clipView = coordinator.scrollView?.contentView {
+                coordinator.observeViewport(of: clipView)
             }
         }
     }
@@ -2550,10 +2586,10 @@ nonisolated struct FieldEdgeStyle: Equatable, Sendable {
 
     static let standard = FieldEdgeStyle()
 
-    /// The outline's shape, continuously rounded.
     /// A card's edge: the standard one, rounder.
     static let card = FieldEdgeStyle(cornerRadius: 12)
 
+    /// The outline's shape, continuously rounded.
     var shape: RoundedRectangle { RoundedRectangle(cornerRadius: cornerRadius, style: .continuous) }
 
     var shadowColor: Color { .black.opacity(shadowOpacity) }
@@ -2718,12 +2754,21 @@ final class FieldEdgeLayers {
         layer.addSublayer(borderLayer)
     }
 
-    /// Fits both layers to `bounds`, in the host's coordinates. Call from `layout()`.
+    /// What the layers were last fitted to.
+    private var laidOutBounds: CGRect?
+
+    /// Fits both layers to `bounds`, in the host's coordinates. Call from `layout()`, however often
+    /// that runs. One that is hidden when this is called is left out.
     func layout(in bounds: CGRect) {
-        let path = style.shape.path(in: bounds).cgPath
-        fillLayer.frame = bounds
-        fillLayer.path = path
-        fillLayer.shadowPath = path
+        guard bounds != laidOutBounds else { return }
+        laidOutBounds = bounds
+        if !fillLayer.isHidden {
+            let path = style.shape.path(in: bounds).cgPath
+            fillLayer.frame = bounds
+            fillLayer.path = path
+            fillLayer.shadowPath = path
+        }
+        guard !borderLayer.isHidden else { return }
         borderLayer.frame = bounds
         borderMask.frame = bounds
         /// The mask strokes centered on its path, so the path runs half a border width in,
@@ -3528,6 +3573,7 @@ final class GlyphBadgeView: NSView {
         let backingScale = unsafe window?.backingScaleFactor ?? 2
         for layer in [circle, sheenLayer, sheenMask] where layer.contentsScale != backingScale {
             layer.contentsScale = backingScale
+            if layer === circle { layer.setNeedsDisplay() }
         }
         /// The fill draws into its own bounds, so it gets a margin for a shape that reaches past the view's.
         let margin: CGFloat = 4
@@ -3729,8 +3775,9 @@ class GlyphSymbolView: NSView {
 /// `nonisolated`, as `CALayer` itself is, so its overrides match in a project whose default
 /// isolation is the main actor — where they would otherwise fail to compile.
 nonisolated final class GlyphBadgeFillLayer: CALayer {
-    var path: CGPath? { didSet { setNeedsDisplay() } }
-    var fillColor: CGColor? { didSet { setNeedsDisplay() } }
+    /// Set at every layout, and drawn by the CPU, so only a change draws it again.
+    var path: CGPath? { didSet { if path != oldValue { setNeedsDisplay() } } }
+    var fillColor: CGColor? { didSet { if fillColor != oldValue { setNeedsDisplay() } } }
 
     override init() {
         super.init()
@@ -5974,11 +6021,17 @@ extension ListTableKit {
 
         // MARK: Writes
 
-        private func write(_ updated: [Entry]) {
-            let updated = configuration?.canonical(updated) ?? updated
+        /// Whether what was written has the rows of `requested`, so that the table can animate to it. A
+        /// `canonical` that adds or drops rows leaves nothing to animate, and the table is reloaded.
+        @discardableResult
+        private func write(_ requested: [Entry]) -> Bool {
+            let updated = configuration?.canonical(requested) ?? requested
             let oldCount = entries.count
             entries = updated
             writeResizing(from: oldCount, to: updated.count) { writeEntries(updated) }
+            guard updated.count != requested.count else { return true }
+            reloadAll()
+            return false
         }
 
         private func confirmingDuplicate(_ candidate: Entry, excluding index: Int?, write: @escaping () -> Void) {
@@ -5993,8 +6046,7 @@ extension ListTableKit {
             guard canAdd, let entry = configuration?.normalize(entry) else { return }
             confirmingDuplicate(entry, excluding: nil) { [weak self] in
                 guard let self, self.canAdd else { return }
-                self.write(self.entries + [entry])
-                self.insertEntryRow(at: self.entries.count - 1)
+                if self.write(self.entries + [entry]) { self.insertEntryRow(at: self.entries.count - 1) }
                 self.onGrew()
             }
         }
@@ -6023,8 +6075,7 @@ extension ListTableKit {
             }
             var updated = entries
             updated.remove(at: target)
-            write(updated)
-            removeEntryRow(at: target)
+            if write(updated) { removeEntryRow(at: target) }
         }
 
         override func moveEntry(from: Int, to: Int) {
