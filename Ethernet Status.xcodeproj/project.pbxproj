@@ -16,8 +16,10 @@
 		CE6054E42F75337A009382C0 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE6054E32F75337A009382C0 /* SettingsView.swift */; };
 		CE613BC92E70DF26005256CB /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE613BC82E70DF26005256CB /* AppDelegate.swift */; };
 		CEAB00022F0000020000AAA1 /* DebugLogKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEAB00012F0000010000AAA1 /* DebugLogKit.swift */; };
-		CEAB00042F0000040000AAA1 /* SettingsKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEAB00032F0000030000AAA1 /* SettingsKit.swift */; };
-		CEAB00062F0000060000AAA1 /* MenuControlKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEAB00052F0000050000AAA1 /* MenuControlKit.swift */; };
+		7D963219088D1B48E4FCE9A5 /* ControlKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10862D6FC503BA19E89A94C /* ControlKit.swift */; };
+		C0C91816C0AD8D4FA099EF63 /* WindowKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 932265FEFF1D56A1FA3A83D5 /* WindowKit.swift */; };
+		BCC9618791AFEB5749035B32 /* MenuKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF59C25CA2DB300FB1DB3772 /* MenuKit.swift */; };
+		27B1DD6739AEAC8829B867F7 /* UtilityKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9D2C4DEAA31FB1545D6DDE2 /* UtilityKit.swift */; };
 		CEAB00082F0000080000AAA1 /* EthernetStatusMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEAB00072F0000070000AAA1 /* EthernetStatusMenu.swift */; };
 		CEAB000A2F00000A0000AAA1 /* Credits.html in Resources */ = {isa = PBXBuildFile; fileRef = CEAB00092F0000090000AAA1 /* Credits.html */; };
 /* End PBXBuildFile section */
@@ -34,8 +36,10 @@
 		CE6054E32F75337A009382C0 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		CE613BC82E70DF26005256CB /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		CEAB00012F0000010000AAA1 /* DebugLogKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DebugLogKit.swift; sourceTree = "<group>"; };
-		CEAB00032F0000030000AAA1 /* SettingsKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsKit.swift; sourceTree = "<group>"; };
-		CEAB00052F0000050000AAA1 /* MenuControlKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuControlKit.swift; sourceTree = "<group>"; };
+		C10862D6FC503BA19E89A94C /* ControlKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlKit.swift; sourceTree = "<group>"; };
+		932265FEFF1D56A1FA3A83D5 /* WindowKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowKit.swift; sourceTree = "<group>"; };
+		CF59C25CA2DB300FB1DB3772 /* MenuKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuKit.swift; sourceTree = "<group>"; };
+		B9D2C4DEAA31FB1545D6DDE2 /* UtilityKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UtilityKit.swift; sourceTree = "<group>"; };
 		CEAB00072F0000070000AAA1 /* EthernetStatusMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EthernetStatusMenu.swift; sourceTree = "<group>"; };
 		CEAB00092F0000090000AAA1 /* Credits.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = Credits.html; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -70,14 +74,16 @@
 			children = (
 				CE613BC82E70DF26005256CB /* AppDelegate.swift */,
 				CEAB00072F0000070000AAA1 /* EthernetStatusMenu.swift */,
-				CEAB00052F0000050000AAA1 /* MenuControlKit.swift */,
 				CE40F8AD2E680FD80065C760 /* StatusSectionView.swift */,
-				CEAB00032F0000030000AAA1 /* SettingsKit.swift */,
 				CE6054E32F75337A009382C0 /* SettingsView.swift */,
 				CE5CF5092E3408E300C12B78 /* EthernetMonitor.swift */,
 				CE40F8AB2E6780320065C760 /* InterfaceReader.swift */,
 				CE40F8A22E6628DC0065C760 /* Preferences.swift */,
 				CEAB00012F0000010000AAA1 /* DebugLogKit.swift */,
+				C10862D6FC503BA19E89A94C /* ControlKit.swift */,
+				932265FEFF1D56A1FA3A83D5 /* WindowKit.swift */,
+				CF59C25CA2DB300FB1DB3772 /* MenuKit.swift */,
+				B9D2C4DEAA31FB1545D6DDE2 /* UtilityKit.swift */,
 				CEAB00092F0000090000AAA1 /* Credits.html */,
 				C2435B6D083D4A233EDA9F0E /* COPYING */,
 				CE40B6412E31BBA800BD5DD4 /* Assets.xcassets */,
@@ -159,8 +165,10 @@
 				CE613BC92E70DF26005256CB /* AppDelegate.swift in Sources */,
 				CE40F8AE2E680FD80065C760 /* StatusSectionView.swift in Sources */,
 				CEAB00022F0000020000AAA1 /* DebugLogKit.swift in Sources */,
-				CEAB00042F0000040000AAA1 /* SettingsKit.swift in Sources */,
-				CEAB00062F0000060000AAA1 /* MenuControlKit.swift in Sources */,
+				7D963219088D1B48E4FCE9A5 /* ControlKit.swift in Sources */,
+				C0C91816C0AD8D4FA099EF63 /* WindowKit.swift in Sources */,
+				BCC9618791AFEB5749035B32 /* MenuKit.swift in Sources */,
+				27B1DD6739AEAC8829B867F7 /* UtilityKit.swift in Sources */,
 				CEAB00082F0000080000AAA1 /* EthernetStatusMenu.swift in Sources */,
 				CE5CF50E2E3408E300C12B78 /* EthernetMonitor.swift in Sources */,
 			);

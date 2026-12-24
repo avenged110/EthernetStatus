@@ -1,10 +1,10 @@
 // MARK: – SettingsView.swift
 // Copyright © 2025 avenged110.
 // SPDX-License-Identifier: GPL-3.0-only
-// The General settings tab, built from the shared SettingsKit primitives
+// The General settings tab, built from the shared ControlKit primitives
 // (SettingsPage / LaunchAtLoginToggle / SettingsDescribedToggle / SettingsLoggingSection).
-// The window chrome, the login-item manager and the log-file monitor now live in
-// SettingsKit.swift; the "About" tab is gone — About is the system About panel.
+// The window chrome now lives in WindowKit.swift, and the login-item manager and the
+// log-file monitor in UtilityKit.swift; the "About" tab is gone — About is the system About panel.
 
 import SwiftUI
 

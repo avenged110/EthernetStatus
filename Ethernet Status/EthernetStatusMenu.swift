@@ -6,8 +6,8 @@
 //
 // This is the project-specific half of what StatusMenuController.swift used to be. The
 // chrome — status item, menu construction, attributed titles, symbol caching, observation
-// loop, synchronous teardown — now lives in the shared MenuControlKit.swift, and the
-// Settings window in the shared SettingsKit.swift. What remains here is only what is
+// loop, synchronous teardown — now lives in the shared MenuKit.swift, and the
+// Settings window in the shared WindowKit.swift. What remains here is only what is
 // actually Ethernet Status's: the reactive menu-bar glyph, the live Status section, the
 // conditional Interfaces submenu, and the Settings…/Network Settings…/About/Quit tail.
 //
@@ -27,10 +27,6 @@ final class EthernetStatusMenu: Loggable {
     // The one long-lived Status section view. `.custom` caches it by id across rebuilds,
     // so it is created once and updated in place — exactly as the old controller kept it.
     private weak var statusSectionView: StatusSectionView?
-
-    // The URL is a compile-time literal that always parses.
-    private static let networkSettingsURL = URL(
-        string: "x-apple.systempreferences:com.apple.Network-Settings.extension")!
 
     // MARK: - Initialization
 
@@ -86,12 +82,10 @@ final class EthernetStatusMenu: Loggable {
                 self?.log("Opening Settings.")
             })
             elements.append(.action(id: "network", title: "Network Settings…", key: "/") {
-                NSWorkspace.shared.open(Self.networkSettingsURL)
+                SystemSettings.open(.network)
             })
             elements.append(.separator)
-            elements.append(.about(title: "About Ethernet Status…") { [weak self] in
-                self?.showAboutPanel()
-            })
+            elements.append(.about(title: "About Ethernet Status…"))
             elements.append(.separator)
             elements.append(.quit(title: "Quit Ethernet Status"))
             return elements
@@ -132,17 +126,6 @@ final class EthernetStatusMenu: Loggable {
     // MARK: - Lifecycle
 
     func install() { menu.install() }
-
-    /// Shows the standard macOS About panel, which renders the app icon, name, version and
-    /// the GPL-3.0 text from Credits.html in the bundle's Resources. The app stays
-    /// `.accessory`; NSApp.activate() is what brings the panel to the front.
-    func showAboutPanel() {
-        NSApp.activate()
-        NSApp.orderFrontStandardAboutPanel(nil)
-        log("Opening the standard About panel.")
-    }
-
-    func markTerminating() { menu.markTerminating() }
 
     func prepareForTerminationSynchronously() {
         settings.close()

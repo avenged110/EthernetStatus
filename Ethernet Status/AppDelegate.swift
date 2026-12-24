@@ -2,7 +2,7 @@
 // Copyright © 2025 avenged110.
 // SPDX-License-Identifier: GPL-3.0-only
 // Contains: the app entry point (@main on AppDelegate), AppState, and AppDelegate.
-// The Settings window is now the shared SettingsWindowController (SettingsKit.swift).
+// The Settings window is now the shared SettingsWindowController (WindowKit.swift).
 
 import Cocoa
 import SwiftUI
@@ -45,7 +45,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
 
     private var statusMenuController: EthernetStatusMenu!
 
-    // The shared Settings window (SettingsKit.swift). One tab, so the tab bar is
+    // The shared Settings window (WindowKit.swift). One tab, so the tab bar is
     // hidden and the content is hosted directly. `.centered` placement and no focus sink
     // preserve today's open-time behavior. Built in applicationDidFinishLaunching rather
     // than in a stored-property initializer (the latter trips a SILGen crash in the
@@ -79,17 +79,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
     // overlapping 90-second polling tasks that all race to write AppState.
     private var addressRetryTask: Task<Void, Never>?
 
-    // Set once applicationShouldTerminate has begun the deferred shutdown, so a second
-    // quit request while the logger's final flush is in flight is a no-op rather than a
-    // concurrent second teardown.
-    private var isTerminating = false
-    private var hasRepliedToTerminate = false
-
-    private let appVersionBuild: String = {
-        let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
-        let b = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
-        return "\(v) (\(b))"
-    }()
+    private let quit = QuitSequence()
 
     // MARK: - Lifecycle
 
@@ -111,7 +101,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
                                maxFileSizeBytes: 5 * 1024 * 1024,
                                timestampFormat: "yyyy-MM-dd'T'HH:mm:ss.SSS"))
         Logger.prepareLogDirectory()
-        log("Ethernet Status \(appVersionBuild) launched.")
+        log("Ethernet Status \(Bundle.main.versionAndBuild) launched.")
 
         settingsWindowController = Self.makeSettingsWindowController()
         statusMenuController = EthernetStatusMenu(
@@ -126,50 +116,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
         setupEthernetMonitor()
     }
 
-    // Shutdown is deferred with '.terminateLater' so the logger's final flush can be
-    // awaited. The previous arrangement lost every line it wrote: shutdownLogging()
-    // canceled the flush loop and dispatched a detached write, and the six log calls
-    // that followed it (this method's own "Cleanup complete" line plus all of
-    // applicationWillTerminate) landed in a buffer that nothing would ever flush again.
-    // Termination logs — the most valuable ones when diagnosing a quit-time hang — were
-    // therefore never on disk. Awaiting 'shutdownLoggingAwaiting()', whose terminal
-    // flush writes inline rather than through a detached task, makes them durable.
+    // Waits for the logger's final flush, which makes the termination lines, the most valuable
+    // ones for a hang on quitting, durable; but not for long, as a menu-bar app that refuses to
+    // quit has no UI to say why.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // Guard against AppKit calling this twice (e.g. a second Quit while the first
-        // is still in flight); the teardown below is not written to run concurrently.
-        guard !isTerminating else { return .terminateLater }
-        isTerminating = true
-
-        log("applicationShouldTerminate: Beginning controlled shutdown.")
-
-        performTeardown()
-        log("Ethernet Status \(appVersionBuild) terminating.")
-
-        // Two racers, whichever finishes first replies. '.terminateLater' hands AppKit
-        // the decision to quit, so if the final flush ever stalled (a wedged network
-        // volume behind the container, a filesystem hang) the app would sit there
-        // refusing to quit with no UI to explain itself. Losing the last few log lines
-        // is a far better outcome than an unquittable menu-bar app, so the wait is
-        // capped and termination proceeds either way.
-        //
-        // Both tasks are @MainActor-isolated, so 'replyToTerminateOnce()' serializes
-        // them without any additional synchronization.
-        Task { @MainActor [weak self] in
-            await Logger.shutdownLoggingAwaiting()
-            self?.replyToTerminateOnce()
-        }
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(2))
-            self?.replyToTerminateOnce()
-        }
-        return .terminateLater
-    }
-
-    // NSApp.reply(toApplicationShouldTerminate:) must be called exactly once.
-    private func replyToTerminateOnce() {
-        guard !hasRepliedToTerminate else { return }
-        hasRepliedToTerminate = true
-        NSApp.reply(toApplicationShouldTerminate: true)
+        quit.begin(work: { [self] in
+            log("applicationShouldTerminate: Beginning controlled shutdown.")
+            performTeardown()
+            log("Ethernet Status \(Bundle.main.versionAndBuild) terminating.")
+        })
     }
 
     // Safety net for the termination paths that bypass applicationShouldTerminate.
@@ -187,7 +142,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
 
         NSWorkspace.shared.notificationCenter.removeObserver(self)
 
-        statusMenuController?.markTerminating()
         statusMenuController?.prepareForTerminationSynchronously()
         statusMenuController = nil
 
