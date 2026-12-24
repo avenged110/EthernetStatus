@@ -339,18 +339,12 @@ func withTimeLimit(_ limit: Duration, _ work: @escaping @MainActor () async -> V
 
 extension UserDefaults {
     /// Stores `value` unless the key already has it, and returns whether it did: every write is
-    /// announced to all of the app, changed or not. A registered default counts as had, and so does
-    /// no value at all for false, 0 and an empty collection, which is how each would be read.
+    /// announced to all of the app, changed or not. A registered default counts as had. No value at
+    /// all never does, not even as false, 0 or an empty list: what reads the key may take its
+    /// absence for something else.
     @discardableResult
     func setIfChanged<T: Equatable>(_ value: T, forKey key: String) -> Bool {
-        let new = value as AnyObject
-        guard let current = object(forKey: key) as? NSObject else {
-            if (new as? NSNumber)?.doubleValue == 0 { return false }
-            if let collection = value as? any Collection, !(value is String), collection.isEmpty { return false }
-            set(value, forKey: key)
-            return true
-        }
-        guard !current.isEqual(new) else { return false }
+        if let current = object(forKey: key) as? NSObject, current.isEqual(value as AnyObject) { return false }
         set(value, forKey: key)
         return true
     }

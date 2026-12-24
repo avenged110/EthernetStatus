@@ -1999,7 +1999,10 @@ extension Text {
 @MainActor
 enum SheetHost {
     /// The app's own choice of window.
-    static var window: () -> NSWindow? = { NSApp.keyWindow ?? NSApp.mainWindow }
+    static var window: () -> NSWindow? = {
+        // Not an About panel or the like, if there is a real window.
+        [NSApp.keyWindow, NSApp.mainWindow].compactMap { $0 }.map { root(of: $0) }.first { $0.canBecomeMain } ?? NSApp.keyWindow
+    }
     /// Whether the window is on its way (at launch, say), so that it is worth waiting for.
     static var isExpectingWindow: () -> Bool = { false }
     /// How long it is waited for before an alert is shown without it.
@@ -2010,11 +2013,19 @@ enum SheetHost {
     /// shows a window's second sheet only once the first has closed, and until then nobody would
     /// know of it. Alerts and panels are left to finish first.
     fileprivate static func ready(_ preferred: NSWindow?) -> NSWindow? {
-        for case let window? in [preferred, window()] where window.isVisible || window.isMiniaturized {
+        for case let window? in [preferred, window()].map({ $0.map { root(of: $0) } }) where window.isVisible || window.isMiniaturized {
             if window.isMiniaturized { window.deminiaturize(nil) }
             return front(of: window, past: { !($0 is NSPanel) })
         }
         return nil
+    }
+
+    /// The window that a sheet, an alert or a popover is on: a second alert goes there, not on the
+    /// first, and nothing goes on a popover, which would take it along as it closes.
+    private static func root(of window: NSWindow) -> NSWindow {
+        var root = window
+        while let host = root.sheetParent ?? root.parent { root = host }
+        return root
     }
 
     /// The sheet in front of everything on `window`, or the window.

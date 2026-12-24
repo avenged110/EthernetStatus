@@ -2415,7 +2415,10 @@ final class CoastingScrollStopper: NSObject, Loggable {
     /// Identifies the current `pending`, so a superseded timeout does nothing.
     private var pendingGeneration = 0
 
+    /// Again for another scroll view, it leaves the first.
     func install(on scrollView: NSScrollView) {
+        guard self.scrollView !== scrollView else { return }
+        remove()
         self.scrollView = scrollView
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(liveScrollStarted(_:)),
@@ -6656,7 +6659,8 @@ nonisolated struct TextInputFilter: Sendable {
 /// Applies an `TextInputFilter` to every proposed change. One per field: AppKit keeps a field's
 /// display state in its formatter, and a shared one mixes the fields' up.
 nonisolated final class TextInputFilterFormatter: Formatter, @unchecked Sendable {
-    let filter: TextInputFilter
+    /// Only used on the main thread, as the field is.
+    var filter: TextInputFilter
 
     init(filter: TextInputFilter) {
         self.filter = filter
@@ -6714,6 +6718,84 @@ nonisolated final class TextInputFilterFormatter: Formatter, @unchecked Sendable
         let limit = min(limit, a.length, b.length)
         while length < limit, a.character(at: length) == b.character(at: length) { length += 1 }
         return length
+    }
+}
+
+// MARK: Undo
+
+/// Reports an undo or redo in the field while it is being edited: AppKit changes its text then
+/// without telling anyone, and what follows the field would go on with the old text.
+@MainActor
+private final class FieldUndoObserver: NSObject {
+    private weak var field: NSTextField?
+    private let changed: (NSTextField) -> Void
+
+    init(_ field: NSTextField, changed: @escaping (NSTextField) -> Void) {
+        self.field = field
+        self.changed = changed
+        super.init()
+        for name in [Notification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
+            NotificationCenter.default.addObserver(self, selector: #selector(undid(_:)), name: name, object: nil)
+        }
+    }
+
+    @objc private func undid(_ notification: Notification) {
+        guard let field, let editor = field.currentEditor(), editor.undoManager === notification.object as? UndoManager else { return }
+        changed(field)
+    }
+}
+
+/// The undo history of a `FilteredTextField`: the texts it held, the latest last. AppKit asks for an
+/// `UndoManager`, and registers steps of its own with it, which are ignored.
+private final class FieldHistory: UndoManager {
+    var current: () -> String = { "" }
+    var restore: (String) -> Void = { _ in }
+    private var earlier: [String] = []
+    private var later: [String] = []
+    /// The text after the last change, if that was typing at its end: more of it is undone along
+    /// with it, as in any text field.
+    private var typed: String?
+
+    override init() {
+        super.init()
+        disableUndoRegistration()
+    }
+
+    func note(from old: String, to new: String) {
+        guard old != new else { return }
+        // Two characters: one typed, and one that the filter put before it.
+        let isTyping = new.hasPrefix(old) && new.count - old.count <= 2
+        if !isTyping || typed != old || earlier.isEmpty { earlier.append(old) }
+        typed = isTyping ? new : nil
+        later = []
+    }
+
+    override var canUndo: Bool { !earlier.isEmpty }
+    override var canRedo: Bool { !later.isEmpty }
+
+    override func undo() {
+        guard let text = earlier.popLast() else { return }
+        later.append(current())
+        typed = nil
+        restore(text)
+    }
+
+    override func redo() {
+        guard let text = later.popLast() else { return }
+        earlier.append(current())
+        typed = nil
+        restore(text)
+    }
+
+    override func undoNestedGroup() { undo() }
+
+    /// AppKit's, for any text put in the field: that of an undo too.
+    override func removeAllActions() {}
+
+    func forget() {
+        earlier = []
+        later = []
+        typed = nil
     }
 }
 
@@ -6790,12 +6872,14 @@ struct FilteredTextField: NSViewRepresentable {
         field.focusesOnAppear = focusesOnAppear
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.onUndo = { [weak coordinator = context.coordinator] in coordinator?.restore($0) }
         return field
     }
 
     func updateNSView(_ field: Field, context: Context) {
         let coordinator = context.coordinator
         coordinator.parent = self
+        (field.formatter as? TextInputFilterFormatter)?.filter = filter
         if field.placeholderString != placeholder { field.placeholderString = placeholder }
         if field.font != font { field.font = font }
         if field.alignment != alignment { field.alignment = alignment }
@@ -6806,7 +6890,10 @@ struct FilteredTextField: NSViewRepresentable {
         // Text that was typed is never written back into the field being edited: AppKit would
         // reset its editor and lose the insertion point. Text from elsewhere (a refused value put
         // back, a reset) replaces what is there even then.
-        if field.stringValue != text, field.currentEditor() == nil || text != coordinator.agreed { field.stringValue = text }
+        if field.stringValue != text, field.currentEditor() == nil || text != coordinator.agreed {
+            field.stringValue = text
+            field.forgetUndo()
+        }
         coordinator.agreed = text
     }
 
@@ -6832,9 +6919,12 @@ struct FilteredTextField: NSViewRepresentable {
         func controlTextDidBeginEditing(_ notification: Notification) { parent.onBeginEditing?() }
 
         func controlTextDidChange(_ notification: Notification) {
-            guard let field = notification.object as? NSTextField else { return }
+            guard let field = notification.object as? Field else { return }
             wasEdited = true
+            // An input method's composition isn't text yet, and hasn't been through the filter.
+            guard (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
             let earlier = agreed
+            field.noteChange(from: earlier)
             publish(field.stringValue)
             guard parent.onFill != nil, isFull(field.stringValue), !isFull(earlier) else { return }
             // Next turn: AppKit is still inside the keystroke, and moving the focus now would tear
@@ -6843,6 +6933,12 @@ struct FilteredTextField: NSViewRepresentable {
                 guard let self, let field, field.currentEditor() != nil else { return }
                 parent.onFill?(field)
             }
+        }
+
+        /// An undo or redo has put a text back.
+        fileprivate func restore(_ text: String) {
+            wasEdited = true
+            publish(text)
         }
 
         private func isFull(_ text: String) -> Bool { text.compactMap(parent.filter.map).count >= parent.filter.maxLength }
@@ -6869,7 +6965,12 @@ struct FilteredTextField: NSViewRepresentable {
             guard let field = notification.object as? NSTextField else { return }
             let edited = wasEdited
             wasEdited = false
-            if edited { publish(field.stringValue) }
+            if edited {
+                // What an input method left behind was never filtered.
+                let accepted = parent.filter.apply(field.stringValue)
+                if field.stringValue != accepted { field.stringValue = accepted }
+                publish(accepted)
+            }
             guard let onEndEditing = parent.onEndEditing else { return }
             // Here and not on the key press: AppKit writes its editor back into the field as the
             // edit ends, which would undo a change made before.
@@ -6889,11 +6990,40 @@ struct FilteredTextField: NSViewRepresentable {
         }
     }
 
+    /// Has an undo history of its own, of the texts it held. AppKit's records each change as it was
+    /// proposed, before the filter: undoing one would bring back refused characters and take out the
+    /// wrong ones.
+    ///
     /// The window comes from `viewWillMove(toWindow:)`, which hands it over strongly, rather than
     /// from the `unowned(unsafe)` property.
     final class Field: NSTextField {
         var focusesOnAppear = false
+        fileprivate var onUndo: ((String) -> Void)?
+        private let history = FieldHistory()
         private weak var hostWindow: NSWindow?
+
+        /// The field editor asks its field, as a text view asks its delegate.
+        @objc(undoManagerForTextView:)
+        func undoManager(for view: NSTextView) -> UndoManager? {
+            history.current = { [weak self] in self?.stringValue ?? "" }
+            history.restore = { [weak self] text in
+                guard let self else { return }
+                stringValue = text
+                currentEditor()?.selectedRange = NSRange(location: text.utf16.count, length: 0)
+                onUndo?(text)
+            }
+            return history
+        }
+
+        override func textDidEndEditing(_ notification: Notification) {
+            forgetUndo()
+            super.textDidEndEditing(notification)
+        }
+
+        fileprivate func forgetUndo() { history.forget() }
+
+        /// Makes the change from `earlier` to the text there is now undoable.
+        fileprivate func noteChange(from earlier: String) { history.note(from: earlier, to: stringValue) }
 
         override func viewWillMove(toWindow newWindow: NSWindow?) {
             super.viewWillMove(toWindow: newWindow)
@@ -7201,8 +7331,12 @@ struct SegmentedControl<Value: Hashable>: NSViewRepresentable {
             guard let segments = builtSegments, segments.indices.contains(sender.selectedSegment) else { return }
             let tag = segments[sender.selectedSegment].tag
             if tag != selection.wrappedValue { selection.wrappedValue = tag }
-            // Not read back here: a binding that answers from state updated a turn later would put
-            // the old segment back until then. The next update settles it, a declined choice too.
+            // Read back a moment later, for a choice that was declined. Not here: a binding that answers
+            // with the old value until SwiftUI has updated would put the old segment back until then.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self, weak sender] in
+                guard let self, let sender else { return }
+                select(selection.wrappedValue, in: sender)
+            }
         }
 
         /// The least width is the titles' own (the `.fit` distribution) with the control's
@@ -7292,6 +7426,9 @@ struct FilterField: NSViewRepresentable {
         // The clear button sends the action, and no notification that the text changed.
         field.target = context.coordinator
         field.action = #selector(Coordinator.searched(_:))
+        context.coordinator.undoObserver = FieldUndoObserver(field) { [weak coordinator = context.coordinator] in
+            coordinator?.publish($0.stringValue)
+        }
         return field
     }
 
@@ -7309,6 +7446,7 @@ struct FilterField: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSSearchFieldDelegate {
         var parent: FilterField
+        fileprivate var undoObserver: FieldUndoObserver?
 
         init(_ parent: FilterField) { self.parent = parent }
 
@@ -7319,7 +7457,7 @@ struct FilterField: NSViewRepresentable {
 
         @objc func searched(_ sender: NSSearchField) { publish(sender.stringValue) }
 
-        private func publish(_ text: String) {
+        fileprivate func publish(_ text: String) {
             if parent.text != text { parent.text = text }
         }
 
@@ -7504,6 +7642,9 @@ private struct TextBoxRepresentable: NSViewRepresentable {
         // Not while an input method is composing, which setting the text would cut short.
         if textView.string != text, !textView.hasMarkedText() {
             textView.string = text
+            // They undo edits of the text that was there. In this one, AppKit would change the wrong
+            // characters, or crash on a range past its end.
+            context.coordinator.undoManager.removeAllActions()
             changed = true
         }
         if changed { scrollView.updateScrollability() }
@@ -7512,8 +7653,12 @@ private struct TextBoxRepresentable: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: TextBoxRepresentable
+        /// The box's own, so that its steps can be dropped without the window's.
+        let undoManager = UndoManager()
 
         init(_ parent: TextBoxRepresentable) { self.parent = parent }
+
+        func undoManager(for view: NSTextView) -> UndoManager? { undoManager }
 
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? TextBoxView else { return }

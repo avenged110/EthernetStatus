@@ -1307,6 +1307,7 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
 
     private var isInstalled = false
     private var isUpdatingVisibility = false
+    private var needsVisibilityUpdate = false
     private var defaultsObserver: (any NSObjectProtocol)?
     private var clickMonitor: Any?
 
@@ -1337,16 +1338,26 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
     public func updateVisibility() {
         /// AppKit writes preferences of its own as an item is added or removed, and the notification
         /// of that comes back here before the item is in place.
-        guard isInstalled, !isUpdatingVisibility else { return }
+        guard isInstalled else { return }
+        guard !isUpdatingVisibility else {
+            needsVisibilityUpdate = true
+            return
+        }
         isUpdatingVisibility = true
         defer { isUpdatingVisibility = false }
-        let isWanted = configuration.isVisible?() ?? true
-        if isWanted, statusItem == nil {
-            addStatusItem()
-            configuration.onVisibilityChange?(true)
-        } else if !isWanted, statusItem != nil {
-            removeStatusItem()
-            configuration.onVisibilityChange?(false)
+        /// Once more if asked meanwhile: `onVisibilityChange` can change what `isVisible` answers.
+        /// Not for ever, should the two disagree.
+        for _ in 0..<3 {
+            needsVisibilityUpdate = false
+            let isWanted = configuration.isVisible?() ?? true
+            if isWanted, statusItem == nil {
+                addStatusItem()
+                configuration.onVisibilityChange?(true)
+            } else if !isWanted, statusItem != nil {
+                removeStatusItem()
+                configuration.onVisibilityChange?(false)
+            }
+            guard needsVisibilityUpdate else { return }
         }
     }
 
