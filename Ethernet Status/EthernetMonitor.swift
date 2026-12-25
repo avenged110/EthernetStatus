@@ -58,6 +58,8 @@ actor EthernetMonitor: Loggable {
 
     /// The next look, while one is due.
     private var evaluation: Task<Void, Never>?
+    /// When the changes began that it waits out.
+    private var burstStart: ContinuousClock.Instant?
 
     init(onChange: @escaping @MainActor (EthernetStatus) -> Void) {
         self.onChange = onChange
@@ -72,13 +74,24 @@ actor EthernetMonitor: Loggable {
         await evaluate()
     }
 
-    /// Looks again in a moment. Changes come in bursts, and one look does for all that come until then.
-    func setNeedsEvaluation(after delay: Duration = .milliseconds(150)) {
-        guard evaluation == nil else { return }
+    /// Looks again once things have been quiet for a moment, so that a link that drops only briefly
+    /// isn't reported, but within a second, however many changes keep coming.
+    func setNeedsEvaluation() {
+        let now = ContinuousClock.now
+        let start = burstStart ?? now
+        burstStart = start
+        evaluate(at: min(now + .milliseconds(150), start + .seconds(1)))
+    }
+
+    /// Takes the place of a look that is already due.
+    private func evaluate(at time: ContinuousClock.Instant) {
+        evaluation?.cancel()
         evaluation = Task {
-            try? await Task.sleep(for: delay)
+            try? await Task.sleep(until: time, clock: .continuous)
+            guard !Task.isCancelled else { return }
             // Before looking, so that a change from here on leads to another look.
             evaluation = nil
+            burstStart = nil
             await evaluate()
         }
     }
@@ -87,11 +100,11 @@ actor EthernetMonitor: Loggable {
         if store == nil { store = connect() }
         guard let store, let network = NetworkSnapshot(store), let names = InterfaceReader.ethernetNames() else {
             // What is on screen stays: not knowing isn't being disconnected. The next try gets a store
-            // of its own.
+            // of its own, and comes sooner if something changes.
             log("The network's state can't be read; trying again in 10 seconds.", level: .error)
             if let store { SCDynamicStoreSetDispatchQueue(store, nil) }
             store = nil
-            setNeedsEvaluation(after: .seconds(10))
+            evaluate(at: .now + .seconds(10))
             return
         }
         let current = EthernetStatus(network, ethernet: names)
