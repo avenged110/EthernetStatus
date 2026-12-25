@@ -2,7 +2,8 @@
 // Copyright © 2026 avenged110.
 // SPDX-License-Identifier: GPL-3.0-only
 /// Helpers that draw nothing themselves: launching at login, quitting, preferences, watching
-/// folders and the date, formatting, and links to System Settings.
+/// folders and the date, formatting, links to System Settings, limits on parallel work, and
+/// temporary folders.
 ///
 /// STANDARDIZED HELPERS — one file, in every project. An app hooks in from its own code and
 /// never edits this file.
@@ -22,6 +23,8 @@
 ///   7. CurrentDay       — today, kept right past midnight.
 ///   8. Formatting       — version strings, fixed decimals, zero padding, counted nouns.
 ///   9. SystemSettings   — opens System Settings at a pane.
+///  10. TaskSlots        — lets only so many tasks at a time do something heavy.
+///  11. ScratchFolder    — a temporary folder that never stays behind.
 ///
 /// Controls live in ControlKit, windows and panels in WindowKit, menus in MenuKit.
 ///
@@ -633,5 +636,127 @@ enum SystemSettings {
             if let url = URL(string: "x-apple.systempreferences:" + name), NSWorkspace.shared.open(url) { return true }
         }
         return NSWorkspace.shared.open(URL(filePath: "/System/Applications/System Settings.app", directoryHint: .isDirectory))
+    }
+}
+
+// MARK: - ━━━━━━━━━━ 10. TaskSlots ━━━━━━━━━━
+///
+///   static let decoding = TaskSlots(2)
+///   let image = try await decoding.run { try await decode(url) }
+///
+/// For work that gains nothing from more at once (one disk), or would run out of something (memory,
+/// decoders). Those that wait hold up no thread, and get their turn in the order they came. One that
+/// is canceled while it waits leaves at once. Work that has a slot must not wait for another of the same
+/// slots: once all are taken that way, none is ever given back.
+
+final class TaskSlots: Sendable {
+    private struct State {
+        var free: Int
+        var waiting: [(id: UInt64, turn: CheckedContinuation<Bool, Never>)] = []
+        var lastID: UInt64 = 0
+    }
+    private let state: Mutex<State>
+
+    init(_ count: Int) { state = Mutex(State(free: max(1, count))) }
+
+    /// Runs `work`, away from the caller's actor, once there is a slot for it. Throws what it throws, or
+    /// `CancellationError` if the task was canceled before its turn.
+    func run<Value: Sendable>(_ work: @concurrent @Sendable () async throws -> Value) async throws -> Value {
+        guard await take() else { throw CancellationError() }
+        defer { give() }
+        try Task.checkCancellation()
+        return try await work()
+    }
+
+    /// False if the task was canceled.
+    private func take() async -> Bool {
+        let id = state.withLock { state in
+            state.lastID += 1
+            return state.lastID
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { turn in
+                // Canceled from here on, `onCancel` waits for the lock, and finds the turn in the list.
+                let answer: Bool? = state.withLock { state in
+                    if Task.isCancelled { return false }
+                    if state.free > 0 {
+                        state.free -= 1
+                        return true
+                    }
+                    state.waiting.append((id, turn))
+                    return nil
+                }
+                if let answer { turn.resume(returning: answer) }
+            }
+        } onCancel: {
+            let turn = state.withLock { state in state.waiting.firstIndex { $0.id == id }.map { state.waiting.remove(at: $0).turn } }
+            turn?.resume(returning: false)
+        }
+    }
+
+    private func give() {
+        let next = state.withLock { state -> CheckedContinuation<Bool, Never>? in
+            guard state.waiting.isEmpty else { return state.waiting.removeFirst().turn }
+            state.free += 1
+            return nil
+        }
+        next?.resume(returning: true)
+    }
+}
+
+// MARK: - ━━━━━━━━━━ 11. ScratchFolder ━━━━━━━━━━
+///
+///   let scratch = try ScratchFolder()
+///   defer { scratch.remove() }
+///   try data.write(to: scratch.file("cover.jpg"))
+///
+///   ScratchFolder.removeAll(before: launchDate)       // at launch: what a crash left behind
+///
+/// A folder of the app's own in the temporary folder, which no other user can look into. It goes with
+/// this object, so whoever uses the files has to hold on to it. The `defer` does that, too: without it,
+/// Swift may let go of `scratch` right after its last use, while something is still reading the files.
+/// Whoever needs to know that there is space should make the folder first, and then look.
+
+final class ScratchFolder: Sendable {
+    /// Without the sandbox, all apps share one temporary folder.
+    private static let prefix = "\(Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName).scratch-"
+    /// Deletes what the main thread lets go of. Large files take a while, some 27 ms for each GB, and a window
+    /// would stand still. The process ends only once that is done.
+    private static let deleter: DispatchQueue = {
+        atexit { ScratchFolder.deleter.sync {} }
+        return DispatchQueue(label: "ScratchFolder", qos: .utility)
+    }()
+
+    let url: URL
+
+    init() throws {
+        // What was let go of before has to be gone, so that its space is free again.
+        if !Thread.isMainThread { Self.deleter.sync {} }
+        url = FileManager.default.temporaryDirectory.appending(path: Self.prefix + UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+
+    deinit {
+        if Thread.isMainThread {
+            Self.deleter.async { [url] in try? FileManager.default.removeItem(at: url) }
+        } else {
+            remove()
+        }
+    }
+
+    /// Deletes the folder and what is in it, if that hasn't been done, and returns once it is gone.
+    func remove() { try? FileManager.default.removeItem(at: url) }
+
+    /// A place in the folder.
+    func file(_ name: String) -> URL { url.appending(path: name, directoryHint: .notDirectory) }
+
+    /// Deletes this app's folders that are older than `date`: with the time of its launch, what a crash
+    /// has left. Those of another copy of the app that is running can be among them.
+    static func removeAll(before date: Date) {
+        let files = FileManager.default
+        for url in (try? files.contentsOfDirectory(at: files.temporaryDirectory, includingPropertiesForKeys: [.creationDateKey])) ?? []
+        where url.lastPathComponent.hasPrefix(prefix) {
+            if let created = try? url.resourceValues(forKeys: [.creationDateKey]).creationDate, created < date { try? files.removeItem(at: url) }
+        }
     }
 }

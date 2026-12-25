@@ -30,7 +30,8 @@
 ///  10. SearchField      — `FilterField`, a search field anywhere in a window.
 ///  11. TextBox          — `TextBox`, a multi-line text field.
 ///  12. Buttons          — `CopyButton` and `HelpButton`.
-///  13. EmbeddedList     — `EmbeddedList` and `ListBar`: a list with "+" and "−" along its bottom.
+///  13. EmbeddedList     — `EmbeddedList` and `ListBar`: a list in an outlined box, with "+" and "−" along
+///                         its bottom, or without.
 ///  14. Placeholder      — `Placeholder`, what shows while there is nothing else to.
 ///  15. FileDrop         — `FileDropView`, a drop target for files.
 ///  16. StatusLevel      — how something stands, for a `SymbolBadge`.
@@ -8137,6 +8138,7 @@ private struct HelpButtonRepresentable: NSViewRepresentable {
 ///       ListBarButtonGroup(.add("Add") { … }, .remove("Remove", isEnabled: hasSelection) { … })
 ///   }
 ///   .listPlaceholder(items.isEmpty ? "No items." : nil)
+///   EmbeddedList { MyTable() }                    // nothing to add or remove: the box alone
 ///
 /// The buttons come in two forms: `ListBarButtonGroup` is one pill with a divider between them, and
 /// `ListBarButton` a button of its own, for each:
@@ -8197,12 +8199,20 @@ struct EmbeddedList<List: View, Buttons: View>: View {
         let shape = RoundedRectangle(cornerRadius: 6)
         VStack(spacing: 0) {
             list.frame(minHeight: height, maxHeight: height ?? .infinity)
-            Divider()
-            ListBar(size: size) { buttons }
+            if Buttons.self != EmptyView.self {
+                Divider()
+                ListBar(size: size) { buttons }
+            }
         }
         .frame(maxHeight: height == nil ? .infinity : nil)
         .clipShape(shape)
         .overlay(shape.strokeBorder(Color(nsColor: .separatorColor)).allowsHitTesting(false))
+    }
+}
+
+extension EmbeddedList where Buttons == EmptyView {
+    init(height: CGFloat? = nil, @ViewBuilder list: () -> List) {
+        self.init(height: height, list: list) { EmptyView() }
     }
 }
 
@@ -8416,6 +8426,7 @@ final class ListBarSegmentedControl: NSSegmentedControl {
 ///   Placeholder(emblem: .progress, title: "Comparing…", message: progress, style: .compact)
 ///   Placeholder(message: "No results.")                        // one line of text
 ///   table.listPlaceholder(rows.isEmpty ? "No items." : nil)    // the same, over an empty list
+///   table.listPlaceholder("Reading…", isWorking: true)         // with a spinner above
 ///
 /// What a view shows while it has nothing else to. The glyph, the title and the first line of the
 /// message are always in the same places, whatever the message's length and with or without a
@@ -8460,6 +8471,8 @@ struct Placeholder: View {
     let actionTitle: String?
     let action: (() -> Void)?
     let style: Style
+    /// Of the message alone: a spinner with it.
+    private var isWorking = false
 
     /// Both `actionTitle` and `action` for a button under the message.
     init(emblem: Emblem, title: String? = nil, message: String? = nil, actionTitle: String? = nil,
@@ -8478,30 +8491,47 @@ struct Placeholder: View {
         self.init(emblem: .symbol(glyph), title: title, message: message, actionTitle: actionTitle, action: action, style: style)
     }
 
-    /// The message alone, centered: for a list or a sheet's results.
-    init(message: String) {
+    /// The message alone, centered: for a list or a sheet's results. `isWorking` puts a spinner above it, or
+    /// beside it where that is too low, and leaves the message in its place.
+    init(message: String, isWorking: Bool = false) {
         emblem = nil
         title = nil
         self.message = message
         actionTitle = nil
         action = nil
         style = Style(messageFont: .system(size: 13), background: nil)
+        self.isWorking = isWorking
     }
 
     var body: some View {
         if emblem == nil {
-            Text(message ?? "")
-                .font(style.messageFont)
-                .foregroundStyle(style.messageStyle)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 40)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Group {
+                if isWorking {
+                    ViewThatFits(in: .vertical) {
+                        line.overlay(alignment: .top) { spinner.alignmentGuide(.top) { $0[.bottom] + 12 } }.padding(.vertical, 32)
+                        line.overlay(alignment: .leading) { spinner.alignmentGuide(.leading) { $0[.trailing] + 8 } }
+                    }
+                } else {
+                    line
+                }
+            }
+            .padding(.horizontal, 40)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             block
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: Alignment(horizontal: .center, vertical: Self.anchor))
                 .background(style.background ?? .clear)
         }
     }
+
+    private var line: some View {
+        Text(message ?? "")
+            .font(style.messageFont)
+            .foregroundStyle(style.messageStyle)
+            .multilineTextAlignment(.center)
+    }
+
+    private var spinner: some View { ProgressView().controlSize(.small) }
 
     /// The content, and a hidden one of the standard length behind it that shares its top. The
     /// frame centers the hidden one, not the content, which would move up by half of every line
@@ -8575,12 +8605,13 @@ struct Placeholder: View {
 
 extension View {
     /// Covers an empty list with its own row color and `text`, while there is any. `header` leaves
-    /// a header row of that height uncovered, `inset` the list's border. Clicks and drops still
-    /// reach the list.
-    func listPlaceholder(_ text: String?, header: CGFloat = 0, inset: CGFloat = 0) -> some View {
+    /// a header row of that height uncovered, `inset` the list's border. While something is being
+    /// done that will fill the list, `isWorking` adds a spinner.
+    /// Clicks and drops still reach the list.
+    func listPlaceholder(_ text: String?, header: CGFloat = 0, inset: CGFloat = 0, isWorking: Bool = false) -> some View {
         overlay {
             if let text {
-                Placeholder(message: text)
+                Placeholder(message: text, isWorking: isWorking)
                     .background(Color(nsColor: NSColor.alternatingContentBackgroundColors[0]))
                     .padding(.top, header)
                     .padding(inset)

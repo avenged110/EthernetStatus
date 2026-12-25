@@ -24,6 +24,7 @@
 ///   8. SheetChrome        — `SheetChrome` and its parts: what every sheet looks like.
 ///   9. Alerts             — `NSAlert.present()` and `AlertQueue`: alerts as sheets, one at a time.
 ///  10. SavePanel          — `SavePanelPresenter`, the open panel's counterpart.
+///  11. FilePanels         — `FilePanels.shared`: both, one at a time, and whether one is open.
 ///
 /// Each section opens with its own documentation. To jump to one, search for "━ 3." (its number).
 ///
@@ -996,7 +997,8 @@ public enum MainWindowLifetime: Loggable {
 ///
 /// Generic, reusable NSOpenPanel helper: presents the panel as a sheet on the asking window
 /// and returns the person's choice through `async`, so a call site is one `await` instead
-/// of a completion handler and a hand-configured panel.
+/// of a completion handler and a hand-configured panel. The `await` always returns: a panel asked for
+/// while an alert is open comes after it, and one that can't be shown counts as canceled.
 ///
 /// App-wide defaults live on `OpenPanelPresenter.defaults`, with per-call overrides for the
 /// initial folder, the size, resizability and movability. `canCreateDirectories` and
@@ -1100,6 +1102,13 @@ struct OpenPanelConfiguration {
         self.isMovable = isMovable
         self.canCreateDirectories = canCreateDirectories
         self.delegate = delegate }
+
+    /// For choosing one folder.
+    static func folder(title: String? = nil, message: String? = nil, prompt: String? = nil, directoryURL: URL? = nil,
+                       canCreateDirectories: Bool? = nil) -> OpenPanelConfiguration {
+        OpenPanelConfiguration(canChooseFiles: false, canChooseDirectories: true, title: title, message: message, prompt: prompt,
+                               directoryURL: directoryURL, canCreateDirectories: canCreateDirectories)
+    }
 }
 
 @MainActor
@@ -1148,28 +1157,11 @@ enum OpenPanelPresenter {
         panel.setContentSize(configuration.contentSize ?? defaults.contentSize)
         panel.isMovable = configuration.isMovable ?? defaults.isMovable
 
-        let targetWindow = SheetHost.ready(window)
-
         /// `panel.delegate` is weak; this reference holds the delegate until the panel closes.
         let delegate = configuration.delegate
         defer { withExtendedLifetime(delegate) {} }
 
-        return await withCheckedContinuation { continuation in
-            if let targetWindow {
-                /// Present as sheet attached to the specified window
-                panel.beginSheetModal(for: targetWindow) { response in
-                    if response == .OK { continuation.resume(returning: .urls(panel.urls))
-                    } else { continuation.resume(returning: .canceled) } }
-            } else {
-                /// Fallback: a standalone modeless panel, for when no window is available
-                /// to attach a sheet to (should rarely happen). `begin` does not block the
-                /// rest of the app.
-                NSApp.activate()
-                panel.begin { response in
-                    if response == .OK { continuation.resume(returning: .urls(panel.urls))
-                    } else { continuation.resume(returning: .canceled) } }
-            }
-        }
+        return await panel.answer(on: window) == .OK ? .urls(panel.urls) : .canceled
     }
 }
 
@@ -2195,7 +2187,8 @@ struct AlertHost: View {
 ///   guard let url = await SavePanelPresenter.present(.init(name: "Backup.zip", types: [.zip])) else { return }
 ///   guard let url = await panel.chooseURL(on: window) else { return }     // a panel set up by hand
 ///
-/// As a sheet, like the open panel, on `window` or the app's own (`SheetHost.window`).
+/// As a sheet, like the open panel, on `window` or the app's own (`SheetHost.window`), and like that one,
+/// after an alert that is open.
 
 @MainActor
 struct SavePanelConfiguration {
@@ -2247,15 +2240,98 @@ enum SavePanelPresenter {
 
 extension NSSavePanel {
     /// Shows the panel, a save or an open one, and returns the (first) URL chosen.
-    func chooseURL(on window: NSWindow? = nil) async -> URL? {
-        let response = await withCheckedContinuation { continuation in
-            if let host = SheetHost.ready(window) {
-                beginSheetModal(for: host) { continuation.resume(returning: $0) }
-            } else {
-                NSApp.activate()
-                begin { continuation.resume(returning: $0) }
+    func chooseURL(on window: NSWindow? = nil) async -> URL? { await answer(on: window) == .OK ? url : nil }
+
+    /// The panels that are open.
+    private static var unanswered: Set<NSSavePanel> = []
+
+    /// Shows the panel as a sheet on `window`, or on the app's own, and waits for the answer. There always is one,
+    /// which AppKit alone doesn't see to: it never shows a panel on a window that has a sheet, and never answers for
+    /// that one, nor for one whose window goes away. Here, a panel comes after an alert that is open. On top of
+    /// another panel, or if its window has gone, it counts as canceled.
+    fileprivate func answer(on window: NSWindow?) async -> NSApplication.ModalResponse {
+        var host = SheetHost.ready(window)
+        while let window = host, let sheet = window.attachedSheet {
+            if let panel = sheet as? NSSavePanel, Self.unanswered.contains(panel) { return .cancel }
+            // An alert has to be answered first. A sheet of the app's own, on a window just coming out of the Dock,
+            // only has to appear: the panel goes on top of it.
+            while window.attachedSheet === sheet, sheet is NSPanel || !sheet.isVisible {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return .cancel }
+                guard Self.isThere(window) else { return .cancel }
+            }
+            host = SheetHost.ready(window)
+        }
+        Self.unanswered.insert(self)
+        // First runs when the panel is on its window, which it is at once.
+        let watch = host.map { host in
+            Task {
+                while !Task.isCancelled, Self.unanswered.contains(self) {
+                    if sheetParent == nil, !Self.isThere(host) { return cancel(nil) }
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
             }
         }
-        return response == .OK ? url : nil
+        defer { watch?.cancel() }
+        return await withCheckedContinuation { continuation in
+            // Only the first answer counts, should its window go at that very moment.
+            let finish = { (response: NSApplication.ModalResponse) in
+                if Self.unanswered.remove(self) != nil { continuation.resume(returning: response) }
+            }
+            if let host {
+                beginSheetModal(for: host, completionHandler: finish)
+            } else {
+                // Without a window, a panel of its own, which doesn't hold up the rest of the app.
+                NSApp.activate()
+                begin(completionHandler: finish)
+            }
+        }
+    }
+
+    /// Hidden or in the Dock, a window keeps its sheets.
+    private static func isThere(_ window: NSWindow) -> Bool { window.isVisible || window.isMiniaturized || NSApp.isHidden }
+}
+
+// MARK: - ━━━━━━━━━━ 11. FilePanels ━━━━━━━━━━
+///
+///   FilePanels.shared.open(.folder(prompt: "Add")) { urls in add(urls[0]) }
+///   FilePanels.shared.save(.init(name: "Backup.zip", types: [.zip])) { url in backUp(to: url) }
+///   Button("Choose…") { … }.disabled(FilePanels.shared.isShowing)
+///
+/// The panels of `OpenPanelPresenter` and `SavePanelPresenter`, for an app that shows one at a time: asked
+/// again while one is open (a second click, a shortcut), nothing happens. Views and menus can follow
+/// `isShowing`, and turn off what can't go on until the panel is answered.
+
+@MainActor @Observable
+final class FilePanels {
+    /// For the whole app. A document window that has panels of its own can have one of these, too.
+    static let shared = FilePanels()
+
+    /// Whether a panel is open, or waits for an alert to be answered. It is over by the time `use` is called,
+    /// which can ask for the next one. Nothing gets in between: all of that is one turn of the main thread.
+    private(set) var isShowing = false
+
+    init() {}
+
+    /// `use` is given what was chosen, never an empty list, and isn't called if the person canceled.
+    func open(_ configuration: OpenPanelConfiguration, on window: NSWindow? = nil, then use: @escaping @MainActor ([URL]) -> Void) {
+        show(then: use) {
+            guard case .urls(let urls) = await OpenPanelPresenter.present(configuration: configuration, attachedTo: window), !urls.isEmpty else { return nil }
+            return urls
+        }
+    }
+
+    /// `use` is given where to save, and isn't called if the person canceled.
+    func save(_ configuration: SavePanelConfiguration, on window: NSWindow? = nil, then use: @escaping @MainActor (URL) -> Void) {
+        show(then: use) { await SavePanelPresenter.present(configuration, on: window) }
+    }
+
+    private func show<Answer>(then use: @escaping @MainActor (Answer) -> Void, _ ask: @escaping @MainActor () async -> Answer?) {
+        guard !isShowing else { return }
+        isShowing = true
+        Task {
+            let answer = await ask()
+            isShowing = false
+            if let answer { use(answer) }
+        }
     }
 }
