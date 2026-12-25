@@ -8134,21 +8134,39 @@ private struct HelpButtonRepresentable: NSViewRepresentable {
 ///   EmbeddedList(height: 200) {                    // or no height, to fill what there is
 ///       MyTable()
 ///   } buttons: {
-///       ListBarButton(symbol: "plus", help: "Add") { … }
-///       ListBarButton(symbol: "minus", help: "Remove") { … }.disabled(nothingSelected)
+///       ListBarButtonGroup(.add("Add") { … }, .remove("Remove", isEnabled: hasSelection) { … })
 ///   }
 ///   .listPlaceholder(items.isEmpty ? "No items." : nil)
 ///
-/// `ListBar` is the bar alone, and `NSButton.listBarButton` the button alone, for a list built in
-/// AppKit.
+/// The buttons come in two forms: `ListBarButtonGroup` is one pill with a divider between them, and
+/// `ListBarButton` a button of its own, for each:
+///
+///       ListBarButton(symbol: "plus", help: "Add") { … }
+///       ListBarButton(symbol: "minus", help: "Remove") { … }.disabled(nothingSelected)
+///
+/// The bar is as tall as its buttons need, and sets the size of everything in it: `.regular`, or
+/// `.small` for a tight place (`EmbeddedList(size: .small)`, `ListBar(size: .small)`).
+///
+/// `ListBar` is the bar alone. For a list built in AppKit there are `ListBarSegmentedControl` (the
+/// pill) and `NSButton.listBarButton`.
 
 enum ListBarMetrics {
-    /// The bar: room for a small push button and a little air around it.
-    static let height: CGFloat = 30
+    /// The regular bar's height.
+    static let height = height(for: .regular)
+    /// Room for a push button of that size (20 or 16 pt), and a little air around it.
+    static func height(for size: ControlSize) -> CGFloat { isSmall(size) ? 30 : 32 }
+    private static func isSmall(_ size: ControlSize) -> Bool { size == .small || size == .mini }
+
     static let buttonWidth: CGFloat = 30
     static let buttonSpacing: CGFloat = 4
     /// From the bar's edge to its first button.
     static let edgeInset: CGFloat = 6
+
+    /// A button's glyph, in either form.
+    static func glyph(_ symbol: String, help: String, size: NSControl.ControlSize) -> NSImage {
+        let configuration = NSImage.SymbolConfiguration(pointSize: size == .small || size == .mini ? 10 : 12, weight: .semibold)
+        return NSImage(systemSymbolName: symbol, accessibilityDescription: help)?.withSymbolConfiguration(configuration) ?? NSImage()
+    }
 
     /// The fill of the bar, and of a table's header row: what SwiftUI's `.background.secondary`
     /// is there, as a color that AppKit can draw too.
@@ -8159,14 +8177,18 @@ enum ListBarMetrics {
     }
 }
 
-/// A list with its bar of buttons, outlined. `height` is the list's own, without the bar.
+/// A list with its bar of buttons, outlined. `height` is the list's own, without the bar, and `size`
+/// that of the buttons.
 struct EmbeddedList<List: View, Buttons: View>: View {
     private let height: CGFloat?
+    private let size: ControlSize
     private let list: List
     private let buttons: Buttons
 
-    init(height: CGFloat? = nil, @ViewBuilder list: () -> List, @ViewBuilder buttons: () -> Buttons) {
+    init(height: CGFloat? = nil, size: ControlSize = .regular, @ViewBuilder list: () -> List,
+         @ViewBuilder buttons: () -> Buttons) {
         self.height = height
+        self.size = size
         self.list = list()
         self.buttons = buttons()
     }
@@ -8176,7 +8198,7 @@ struct EmbeddedList<List: View, Buttons: View>: View {
         VStack(spacing: 0) {
             list.frame(minHeight: height, maxHeight: height ?? .infinity)
             Divider()
-            ListBar { buttons }
+            ListBar(size: size) { buttons }
         }
         .frame(maxHeight: height == nil ? .infinity : nil)
         .clipShape(shape)
@@ -8184,28 +8206,57 @@ struct EmbeddedList<List: View, Buttons: View>: View {
     }
 }
 
-/// The bar under a list, with its buttons at the leading edge.
+/// The bar under a list, with its buttons at the leading edge, all of one `size`.
 struct ListBar<Buttons: View>: View {
+    private let size: ControlSize
     private let buttons: Buttons
 
-    init(@ViewBuilder buttons: () -> Buttons) { self.buttons = buttons() }
+    init(size: ControlSize = .regular, @ViewBuilder buttons: () -> Buttons) {
+        self.size = size
+        self.buttons = buttons()
+    }
 
     var body: some View {
         HStack(spacing: ListBarMetrics.buttonSpacing) {
             buttons
             Spacer(minLength: 0)
         }
+        .controlSize(size)
         .padding(.horizontal, ListBarMetrics.edgeInset)
-        .frame(height: ListBarMetrics.height)
+        .frame(height: ListBarMetrics.height(for: size))
         .frame(maxWidth: .infinity)
         .background(Color(nsColor: ListBarMetrics.fill))
     }
 }
 
-/// `NSButton.listBarButton` in SwiftUI.
+/// Holds a bezeled control for SwiftUI.
 ///
-/// SwiftUI adds a push button's alignment insets to whatever size it gives it, so the button sits in
+/// SwiftUI adds such a control's alignment insets to whatever size it gives it, so the control sits in
 /// a plain container that Auto Layout fits to it, and SwiftUI sizes the container.
+final class ListBarControlContainer<Control: NSControl>: NSView {
+    let control: Control
+
+    init(_ control: Control) {
+        self.control = control
+        super.init(frame: .zero)
+        // The bezel's shadow falls just outside.
+        clipsToBounds = false
+        control.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(control)
+        NSLayoutConstraint.activate([
+            control.leadingAnchor.constraint(equalTo: leadingAnchor),
+            control.trailingAnchor.constraint(equalTo: trailingAnchor),
+            control.topAnchor.constraint(equalTo: topAnchor),
+            control.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        frame.size = fittingSize
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+}
+
+/// `NSButton.listBarButton` in SwiftUI.
 struct ListBarButton: NSViewRepresentable {
     let symbol: String
     let help: String
@@ -8217,38 +8268,21 @@ struct ListBarButton: NSViewRepresentable {
         @objc func clicked() { action() }
     }
 
-    final class Container: NSView {
-        let button: NSButton
-
-        init(button: NSButton) {
-            self.button = button
-            super.init(frame: .zero)
-            // The bezel's shadow falls just outside.
-            clipsToBounds = false
-            addSubview(button)
-            NSLayoutConstraint.activate([
-                button.leadingAnchor.constraint(equalTo: leadingAnchor),
-                button.trailingAnchor.constraint(equalTo: trailingAnchor),
-                button.topAnchor.constraint(equalTo: topAnchor),
-                button.bottomAnchor.constraint(equalTo: bottomAnchor),
-            ])
-            frame.size = fittingSize
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-    }
-
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeNSView(context: Context) -> Container {
-        Container(button: .listBarButton(symbol, help: help, target: context.coordinator,
-                                         action: #selector(Coordinator.clicked)))
+    func makeNSView(context: Context) -> ListBarControlContainer<NSButton> {
+        ListBarControlContainer(.listBarButton(symbol, help: help, controlSize: .init(context.environment.controlSize),
+                                               target: context.coordinator, action: #selector(Coordinator.clicked)))
     }
 
-    func updateNSView(_ container: Container, context: Context) {
+    func updateNSView(_ container: ListBarControlContainer<NSButton>, context: Context) {
         context.coordinator.action = action
-        let button = container.button
+        let button = container.control
+        let size = NSControl.ControlSize(context.environment.controlSize)
+        if button.controlSize != size {
+            button.controlSize = size
+            button.image = ListBarMetrics.glyph(symbol, help: help, size: size)
+        }
         if button.toolTip != help {
             button.toolTip = help
             button.setAccessibilityLabel(help)
@@ -8257,23 +8291,121 @@ struct ListBarButton: NSViewRepresentable {
         if button.isEnabled != enabled { button.isEnabled = enabled }
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Container, context: Context) -> CGSize? { nsView.fittingSize }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ListBarControlContainer<NSButton>, context: Context) -> CGSize? {
+        nsView.fittingSize
+    }
 }
 
 extension NSButton {
-    /// A small push button with a glyph, `ListBarMetrics.buttonWidth` wide.
-    static func listBarButton(_ symbol: String, help: String, target: AnyObject, action: Selector) -> NSButton {
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: help)?
-            .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
-        let button = NSButton(image: image ?? NSImage(), target: target, action: action)
+    /// A push button with a glyph, `ListBarMetrics.buttonWidth` wide.
+    static func listBarButton(_ symbol: String, help: String, controlSize: NSControl.ControlSize = .regular,
+                              target: AnyObject, action: Selector) -> NSButton {
+        let button = NSButton(image: ListBarMetrics.glyph(symbol, help: help, size: controlSize), target: target, action: action)
         button.bezelStyle = .push
-        button.controlSize = .small
+        button.controlSize = controlSize
         button.toolTip = help
         button.setAccessibilityLabel(help)
         button.translatesAutoresizingMaskIntoConstraints = false
         button.widthAnchor.constraint(equalToConstant: ListBarMetrics.buttonWidth).isActive = true
         button.setContentHuggingPriority(.required, for: .vertical)
         return button
+    }
+}
+
+/// One button of a `ListBarButtonGroup` or `ListBarSegmentedControl`.
+struct ListBarItem {
+    let symbol: String
+    /// The tooltip, and what VoiceOver calls the button.
+    let help: String
+    var isEnabled = true
+    let action: @MainActor () -> Void
+
+    static func add(_ help: String, isEnabled: Bool = true, action: @escaping @MainActor () -> Void) -> ListBarItem {
+        ListBarItem(symbol: "plus", help: help, isEnabled: isEnabled, action: action)
+    }
+
+    static func remove(_ help: String, isEnabled: Bool = true, action: @escaping @MainActor () -> Void) -> ListBarItem {
+        ListBarItem(symbol: "minus", help: help, isEnabled: isEnabled, action: action)
+    }
+}
+
+/// `ListBarSegmentedControl` in SwiftUI. `.disabled` turns off the whole pill, and an item's
+/// `isEnabled` that button alone.
+struct ListBarButtonGroup: NSViewRepresentable {
+    private let items: [ListBarItem]
+
+    init(_ items: ListBarItem...) { self.items = items }
+
+    func makeNSView(context: Context) -> ListBarControlContainer<ListBarSegmentedControl> {
+        ListBarControlContainer(ListBarSegmentedControl(items, controlSize: .init(context.environment.controlSize)))
+    }
+
+    func updateNSView(_ container: ListBarControlContainer<ListBarSegmentedControl>, context: Context) {
+        let control = container.control
+        let size = NSControl.ControlSize(context.environment.controlSize)
+        if control.controlSize != size { control.controlSize = size }
+        control.items = items
+        let enabled = context.environment.isEnabled
+        if control.isEnabled != enabled { control.isEnabled = enabled }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ListBarControlContainer<ListBarSegmentedControl>,
+                      context: Context) -> CGSize? { nsView.fittingSize }
+}
+
+/// Buttons joined in one pill with dividers between them: the system's own segmented control, with
+/// segments that act when clicked instead of staying selected.
+final class ListBarSegmentedControl: NSSegmentedControl {
+    /// Only what differs from before is set again.
+    var items: [ListBarItem] { didSet { update(from: oldValue) } }
+
+    override var controlSize: NSControl.ControlSize {
+        didSet {
+            guard controlSize != oldValue else { return }
+            font = .systemFont(ofSize: NSFont.systemFontSize(for: controlSize))
+            for (index, item) in items.enumerated() where index < segmentCount { setGlyph(of: item, at: index) }
+        }
+    }
+
+    init(_ items: [ListBarItem], controlSize: NSControl.ControlSize = .regular) {
+        self.items = items
+        super.init(frame: .zero)
+        trackingMode = .momentary
+        segmentStyle = .rounded
+        self.controlSize = controlSize
+        font = .systemFont(ofSize: NSFont.systemFontSize(for: controlSize))
+        target = self
+        action = #selector(clicked)
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        update(from: [])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    private func update(from old: [ListBarItem]) {
+        if segmentCount != items.count { segmentCount = items.count }
+        for (index, item) in items.enumerated() {
+            let was = old.indices.contains(index) ? old[index] : nil
+            if was?.symbol != item.symbol || was?.help != item.help {
+                setGlyph(of: item, at: index)
+                setToolTip(item.help, forSegment: index)
+            }
+            if was == nil { setWidth(ListBarMetrics.buttonWidth, forSegment: index) }
+            if isEnabled(forSegment: index) != item.isEnabled { setEnabled(item.isEnabled, forSegment: index) }
+        }
+    }
+
+    private func setGlyph(of item: ListBarItem, at index: Int) {
+        setImage(ListBarMetrics.glyph(item.symbol, help: item.help, size: controlSize), forSegment: index)
+    }
+
+    @objc private func clicked() {
+        guard items.indices.contains(selectedSegment) else { return }
+        items[selectedSegment].action()
     }
 }
 
